@@ -786,11 +786,110 @@ function _u256midpointcmp(::Type{T}, buf::AbstractVector{UInt8}, i::Int, j::Int,
     return (_u256cmp(real, theoretical), true)
 end
 
-# `_u256midpointcmp` with arbitrary precision, for tokens it can't fit in 256 bits: up
-# to `_BIGMID_MAXDIG` significant digits and decimal exponents within ±4000. It
-# allocates, but it settles in about a microsecond the near-midpoint tokens `_sdc`
-# needs tens of microseconds for.
+# `_u256midpointcmp` with more limbs, for tokens it can't fit in 256 bits: up to
+# `_BIGMID_MAXDIG` significant digits and decimal exponents within ±4000. It settles
+# near-midpoint tokens many times faster than `_sdc`, without allocating.
 const _BIGMID_MAXDIG = 800
+
+# Limb capacity of `_BigNat`. The comparands are the token and the midpoint scaled
+# by a common factor, and the caller's bracket puts the token within a factor of 4
+# of the midpoint, so the two differ by at most 2 bits. Depending on the signs of q
+# and of the binary shift, one of them is the digits alone (< 10^800, 2658 bits),
+# the midpoint alone (≤ 2^54), the midpoint times 5^-q with -q ≤ 1075 (2551 bits),
+# or the midpoint times 2^(e2 - q) with q ≥ 0 and e2 ≤ 970 (1025 bits). 42 limbs
+# (2688 bits) therefore hold both. An operation that would overflow returns `false`
+# and the caller falls back to `_sdc`, so a token outside the bracket stays exact.
+const _BIGMID_LIMBS = 42
+
+# Natural number in `n` little-endian limbs. Like `HPD`, it stays on the stack only
+# while every function receiving it is inlined into `_bigmidpointcmp` and nothing
+# stores it.
+mutable struct _BigNat
+    limbs::NTuple{_BIGMID_LIMBS, UInt64}   # read and written only through _limb/_setlimb!
+    n::Int
+    _BigNat() = new()   # limbs past n are undefined
+end
+
+@noinline _bignatboundserror(k::Int) = throw(BoundsError(Base.OneTo(_BIGMID_LIMBS), k))
+
+# Valid only inside `GC.@preserve x`.
+@inline _limbptr(x::_BigNat) = Ptr{UInt64}(pointer_from_objref(x)) + fieldoffset(_BigNat, 1)
+
+Base.@propagate_inbounds function _limb(x::_BigNat, k::Int)
+    @boundscheck 1 <= k <= _BIGMID_LIMBS || _bignatboundserror(k)
+    return GC.@preserve x unsafe_load(_limbptr(x), k)
+end
+
+Base.@propagate_inbounds function _setlimb!(x::_BigNat, k::Int, v::UInt64)
+    @boundscheck 1 <= k <= _BIGMID_LIMBS || _bignatboundserror(k)
+    GC.@preserve x unsafe_store!(_limbptr(x), v, k)
+    return x
+end
+
+@inline function _bignat(v::UInt64)
+    x = _BigNat()
+    x.n = 0
+    if v != 0
+        _setlimb!(x, 1, v)
+        x.n = 1
+    end
+    return x
+end
+
+# x = x * m + a; false if the result needs more than `_BIGMID_LIMBS` limbs
+@inline function _bignatmuladd!(x::_BigNat, m::UInt64, a::UInt64)
+    carry = a
+    for k in 1:x.n
+        p = UInt128(_limb(x, k)) * m + carry
+        _setlimb!(x, k, p % UInt64)
+        carry = (p >> 64) % UInt64
+    end
+    if carry != 0
+        x.n < _BIGMID_LIMBS || return false
+        x.n += 1
+        _setlimb!(x, x.n, carry)
+    end
+    return true
+end
+
+# x *= 5^e for e ≥ 0
+@inline function _bignatpow5!(x::_BigNat, e::Int)
+    while e >= 27
+        _bignatmuladd!(x, _POW5U64[28], zero(UInt64)) || return false
+        e -= 27
+    end
+    return e == 0 || _bignatmuladd!(x, _POW5U64[e + 1], zero(UInt64))
+end
+
+# x <<= s for s ≥ 0
+@inline function _bignatshl!(x::_BigNat, s::Int)
+    (s == 0 || x.n == 0) && return true
+    words = s >> 6
+    bits = s & 63
+    top = bits == 0 ? zero(UInt64) : _limb(x, x.n) >> (64 - bits)
+    n = x.n + words + (top != 0)
+    n <= _BIGMID_LIMBS || return false
+    top != 0 && _setlimb!(x, n, top)
+    for k in x.n:-1:1
+        v = _limb(x, k) << bits
+        bits != 0 && k > 1 && (v |= _limb(x, k - 1) >> (64 - bits))
+        _setlimb!(x, k + words, v)
+    end
+    for k in 1:words
+        _setlimb!(x, k, zero(UInt64))
+    end
+    x.n = n
+    return true
+end
+
+@inline function _bignatcmp(x::_BigNat, y::_BigNat)
+    x.n == y.n || return x.n < y.n ? -1 : 1
+    for k in x.n:-1:1
+        a, b = _limb(x, k), _limb(y, k)
+        a == b || return a < b ? -1 : 1
+    end
+    return 0
+end
 
 function _bigmidpointcmp(::Type{T}, buf::AbstractVector{UInt8}, i::Int, j::Int,
                          decimal::UInt8, lowerbits::UInt64, groupmark=nothing) where
@@ -798,7 +897,11 @@ function _bigmidpointcmp(::Type{T}, buf::AbstractVector{UInt8}, i::Int, j::Int,
     @inbounds if i <= j && (buf[i] == UInt8('-') || buf[i] == UInt8('+'))
         i += 1
     end
-    digits = UInt8[]
+    # First pass: locate the significant digits and the exponent, so that a token
+    # this check rejects costs no big-integer arithmetic.
+    firstdigit = 0   # index of the first nonzero digit
+    lastdigit = 0    # index of the last nonzero digit
+    ndigits = 0      # digits from firstdigit to lastdigit
     point = false
     fraction = 0
     pendingzeros = 0
@@ -808,17 +911,18 @@ function _bigmidpointcmp(::Type{T}, buf::AbstractVector{UInt8}, i::Int, j::Int,
         digit = byte - UInt8('0')
         if digit <= 0x09
             point && (fraction += 1)
-            if isempty(digits)
-                digit == 0 || push!(digits, byte)
+            if ndigits == 0
+                if digit != 0
+                    firstdigit = lastdigit = i
+                    ndigits = 1
+                end
             elseif digit == 0
                 pendingzeros += 1
             else
-                length(digits) + pendingzeros < _BIGMID_MAXDIG || return (0, false)
-                for _ in 1:pendingzeros
-                    push!(digits, UInt8('0'))
-                end
-                push!(digits, byte)
+                ndigits + pendingzeros < _BIGMID_MAXDIG || return (0, false)
+                ndigits += pendingzeros + 1
                 pendingzeros = 0
+                lastdigit = i
             end
         elseif byte == decimal
             point = true
@@ -841,25 +945,40 @@ function _bigmidpointcmp(::Type{T}, buf::AbstractVector{UInt8}, i::Int, j::Int,
         end
         i += 1
     end
-    isempty(digits) && return (0, false)
+    ndigits == 0 && return (0, false)
     q = exponent - Int128(fraction - pendingzeros)
     # The caller's bracket is finite, so a usable exponent is far inside this range.
     -4000 <= q <= 4000 || return (0, false)
-    real = parse(BigInt, String(digits))
+    # Second pass: the digits firstdigit:lastdigit, 19 at a time.
+    real = _bignat(zero(UInt64))
+    chunk = zero(UInt64)
+    chunklen = 0
+    for k in firstdigit:lastdigit
+        digit = buf[k] - UInt8('0')
+        digit <= 0x09 || continue   # decimal point or group mark
+        if chunklen == 19
+            _bignatmuladd!(real, _POW10U64[20], chunk) || return (0, false)
+            chunk = zero(UInt64)
+            chunklen = 0
+        end
+        chunk = 10chunk + digit
+        chunklen += 1
+    end
+    _bignatmuladd!(real, _POW10U64[chunklen + 1], chunk) || return (0, false)
     midpoint, exponent2 = _floatmidpoint(T, lowerbits)
-    theoretical = BigInt(midpoint)
+    theoretical = _bignat(midpoint)
     if q >= 0
-        real *= big(5)^Int(q)
+        _bignatpow5!(real, Int(q)) || return (0, false)
     else
-        theoretical *= big(5)^Int(-q)
+        _bignatpow5!(theoretical, Int(-q)) || return (0, false)
     end
     shift = Int(q) - exponent2
     if shift >= 0
-        real <<= shift
+        _bignatshl!(real, shift) || return (0, false)
     else
-        theoretical <<= -shift
+        _bignatshl!(theoretical, -shift) || return (0, false)
     end
-    return (cmp(real, theoretical), true)
+    return (_bignatcmp(real, theoretical), true)
 end
 
 # Short Float16 boundaries fit in one UInt128. Reusing the exact decimal parts
@@ -940,16 +1059,40 @@ const SDC_MAXDIG = 800   # 768-digit worst case + slack
 # nonzero digit. Binary shifts are exact except that digits past the 800th are
 # dropped; `sticky` records a dropped nonzero digit, which matters only when the
 # kept digits sit exactly halfway between two results.
+#
+# The digits live inline in the object, so an `HPD` that never leaves `_sdc` is
+# not heap-allocated: the compiler places it on the stack. That holds only while
+# every function receiving it is inlined into `_sdc` (hence the `@inline` on
+# `_hpd` and the `_hpd*` helpers) and no path stores it or hands it to a call
+# that is not inlined, including an exception constructor.
 mutable struct HPD
-    d::Vector{UInt8}
+    d::NTuple{SDC_MAXDIG, UInt8}   # read and written only through _digit/_setdigit!
     n::Int
     dp::Int
     sticky::Bool
+    HPD() = new()   # digits start undefined, as an uninitialized buffer would
 end
 
-function _hpd(buf::AbstractVector{UInt8}, i::Int, j::Int, decimal::UInt8,
-              groupmark=nothing)
-    d = Vector{UInt8}(undef, SDC_MAXDIG)
+@noinline _hpdboundserror(k::Int) = throw(BoundsError(Base.OneTo(SDC_MAXDIG), k))
+
+# Valid only inside `GC.@preserve h`.
+@inline _digitptr(h::HPD) = Ptr{UInt8}(pointer_from_objref(h)) + fieldoffset(HPD, 1)
+
+# Digit k of h, with the bounds check that indexing a Vector would perform.
+Base.@propagate_inbounds function _digit(h::HPD, k::Int)
+    @boundscheck 1 <= k <= SDC_MAXDIG || _hpdboundserror(k)
+    return GC.@preserve h unsafe_load(_digitptr(h), k)
+end
+
+Base.@propagate_inbounds function _setdigit!(h::HPD, k::Int, v::UInt8)
+    @boundscheck 1 <= k <= SDC_MAXDIG || _hpdboundserror(k)
+    GC.@preserve h unsafe_store!(_digitptr(h), v, k)
+    return h
+end
+
+@inline function _hpd(buf::AbstractVector{UInt8}, i::Int, j::Int, decimal::UInt8,
+                      groupmark=nothing)
+    h = HPD()
     n = 0
     dp = 0
     sticky = false
@@ -969,7 +1112,7 @@ function _hpd(buf::AbstractVector{UInt8}, i::Int, j::Int, decimal::UInt8,
             else
                 if n < SDC_MAXDIG
                     n += 1
-                    d[n] = dig
+                    _setdigit!(h, n, dig)
                 else
                     sticky |= dig != 0
                 end
@@ -996,14 +1139,17 @@ function _hpd(buf::AbstractVector{UInt8}, i::Int, j::Int, decimal::UInt8,
         end
         k += 1
     end
-    while n > 0 && d[n] == 0
+    while n > 0 && _digit(h, n) == 0
         n -= 1
     end
-    return HPD(d, n, dp, sticky)
+    h.n = n
+    h.dp = dp
+    h.sticky = sticky
+    return h
 end
 
 @inline function _hpdtrim!(h::HPD)
-    @inbounds while h.n > 0 && h.d[h.n] == 0
+    @inbounds while h.n > 0 && _digit(h, h.n) == 0
         h.n -= 1
     end
     h.n == 0 && (h.dp = 0)
@@ -1014,6 +1160,11 @@ end
 # times 2^k plus a carry below 2^k stays below 10 · 2^k, which fits a word for
 # k up to the word size minus 4 (60 bits on 64-bit hosts, 28 on 32-bit ones).
 const _SDC_MAXSHIFT = Sys.WORD_SIZE - 4
+
+# The shift helpers check 1 ≤ k ≤ _SDC_MAXSHIFT on entry. Besides failing fast,
+# the check tells the compiler that k is below the word size, so the shifts by k
+# in their digit loops compile to single shift instructions.
+@noinline _sdcshifterror(k::Int) = throw(ArgumentError(lazy"shift $k is outside 1:$_SDC_MAXSHIFT"))
 
 # 5^k as decimal digits, most significant first
 function _pow5decimal(k::Int)
@@ -1038,13 +1189,14 @@ const _LSHIFTCUTOFF = [_pow5decimal(k) for k in 1:_SDC_MAXSHIFT]
 @inline function _hpdbelow(h::HPD, cutoff::Vector{UInt8})
     @inbounds for k in eachindex(cutoff)
         k > h.n && return true
-        h.d[k] == cutoff[k] || return h.d[k] < cutoff[k]
+        _digit(h, k) == cutoff[k] || return _digit(h, k) < cutoff[k]
     end
     return false
 end
 
 # value *= 2^k for 1 ≤ k ≤ _SDC_MAXSHIFT
-function _hpdleftshift!(h::HPD, k::Int)
+@inline function _hpdleftshift!(h::HPD, k::Int)
+    1 <= k <= _SDC_MAXSHIFT || _sdcshifterror(k)
     delta = @inbounds _LSHIFTDIGITS[k]
     _hpdbelow(h, @inbounds _LSHIFTCUTOFF[k]) && (delta -= 1)
     r = h.n            # next digit to read, from the right
@@ -1052,12 +1204,12 @@ function _hpdleftshift!(h::HPD, k::Int)
     n = zero(UInt)
     while r > 0 || n > 0
         if r > 0
-            n += UInt(@inbounds(h.d[r])) << k
+            n += UInt(@inbounds(_digit(h, r))) << k
             r -= 1
         end
         q = n ÷ 10
         if w <= SDC_MAXDIG
-            h.d[w] = UInt8(n - 10q)
+            _setdigit!(h, w, UInt8(n - 10q))
         else
             h.sticky |= n != 10q
         end
@@ -1070,13 +1222,14 @@ function _hpdleftshift!(h::HPD, k::Int)
 end
 
 # value /= 2^k for 1 ≤ k ≤ _SDC_MAXSHIFT
-function _hpdrightshift!(h::HPD, k::Int)
+@inline function _hpdrightshift!(h::HPD, k::Int)
+    1 <= k <= _SDC_MAXSHIFT || _sdcshifterror(k)
     r = 0
     n = zero(UInt)
     while n >> k == 0  # read until the first quotient digit is nonzero
         if r < h.n
             r += 1
-            n = 10n + @inbounds(h.d[r])
+            n = 10n + @inbounds(_digit(h, r))
         elseif n == 0
             h.n = 0
             h.dp = 0
@@ -1091,15 +1244,15 @@ function _hpdrightshift!(h::HPD, k::Int)
     w = 0
     while r < h.n
         r += 1
-        c = @inbounds h.d[r]
+        c = @inbounds _digit(h, r)
         w += 1
-        h.d[w] = UInt8(n >> k)
+        _setdigit!(h, w, UInt8(n >> k))
         n = 10 * (n & mask) + c
     end
     while n > 0
         if w < SDC_MAXDIG
             w += 1
-            h.d[w] = UInt8(n >> k)
+            _setdigit!(h, w, UInt8(n >> k))
         else
             h.sticky |= n >> k != 0
         end
@@ -1110,7 +1263,7 @@ function _hpdrightshift!(h::HPD, k::Int)
 end
 
 # value *= 2^k for any k, in passes of at most _SDC_MAXSHIFT bits
-function _hpdshift!(h::HPD, k::Int)
+@inline function _hpdshift!(h::HPD, k::Int)
     while k > 0
         s = min(k, _SDC_MAXSHIFT)
         _hpdleftshift!(h, s)
@@ -1125,19 +1278,19 @@ function _hpdshift!(h::HPD, k::Int)
 end
 
 # The integer nearest the value, ties to even; a sticky tail breaks a tie upward.
-function _hpdroundedinteger(h::HPD)
+@inline function _hpdroundedinteger(h::HPD)
     n = zero(UInt64)
     k = 0
     while k < h.dp
         k += 1
-        n = 10n + (k <= h.n ? @inbounds(h.d[k]) : 0x00)
+        n = 10n + (k <= h.n ? @inbounds(_digit(h, k)) : 0x00)
     end
     nd = h.dp
     roundup = false
     if 0 <= nd < h.n
-        d = @inbounds h.d[nd + 1]
+        d = @inbounds _digit(h, nd + 1)
         roundup = d > 5 || (d == 5 && (nd + 1 < h.n || h.sticky ||
-                                       (nd > 0 && isodd(@inbounds h.d[nd]))))
+                                       (nd > 0 && isodd(@inbounds _digit(h, nd)))))
     end
     return n + roundup
 end
@@ -1170,8 +1323,8 @@ _sdc(buf::AbstractVector{UInt8}, i::Int, j::Int, neg::Bool, decimal::UInt8,
         _hpdrightshift!(h, s)
         e2 += s
     end
-    while h.dp < 0 || (h.dp == 0 && @inbounds(h.d[1]) < 5)
-        s = h.dp < 0 ? _sdcshift(-h.dp) : @inbounds(h.d[1]) < 2 ? 2 : 1
+    while h.dp < 0 || (h.dp == 0 && @inbounds(_digit(h, 1)) < 5)
+        s = h.dp < 0 ? _sdcshift(-h.dp) : @inbounds(_digit(h, 1)) < 2 ? 2 : 1
         _hpdleftshift!(h, s)
         e2 -= s
     end
