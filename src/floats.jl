@@ -786,11 +786,110 @@ function _u256midpointcmp(::Type{T}, buf::AbstractVector{UInt8}, i::Int, j::Int,
     return (_u256cmp(real, theoretical), true)
 end
 
-# `_u256midpointcmp` with arbitrary precision, for tokens it can't fit in 256 bits: up
-# to `_BIGMID_MAXDIG` significant digits and decimal exponents within ±4000. It
-# allocates, but it settles in about a microsecond the near-midpoint tokens `_sdc`
-# needs tens of microseconds for.
+# `_u256midpointcmp` with more limbs, for tokens it can't fit in 256 bits: up to
+# `_BIGMID_MAXDIG` significant digits and decimal exponents within ±4000. It settles
+# near-midpoint tokens many times faster than `_sdc`, without allocating.
 const _BIGMID_MAXDIG = 800
+
+# Limb capacity of `_BigNat`. The comparands are the token and the midpoint scaled
+# by a common factor, and the caller's bracket puts the token within a factor of 4
+# of the midpoint, so the two differ by at most 2 bits. Depending on the signs of q
+# and of the binary shift, one of them is the digits alone (< 10^800, 2658 bits),
+# the midpoint alone (≤ 2^54), the midpoint times 5^-q with -q ≤ 1075 (2551 bits),
+# or the midpoint times 2^(e2 - q) with q ≥ 0 and e2 ≤ 970 (1025 bits). 42 limbs
+# (2688 bits) therefore hold both. An operation that would overflow returns `false`
+# and the caller falls back to `_sdc`, so a token outside the bracket stays exact.
+const _BIGMID_LIMBS = 42
+
+# Natural number in `n` little-endian limbs. Like `HPD`, it stays on the stack only
+# while every function receiving it is inlined into `_bigmidpointcmp` and nothing
+# stores it.
+mutable struct _BigNat
+    limbs::NTuple{_BIGMID_LIMBS, UInt64}   # read and written only through _limb/_setlimb!
+    n::Int
+    _BigNat() = new()   # limbs past n are undefined
+end
+
+@noinline _bignatboundserror(k::Int) = throw(BoundsError(Base.OneTo(_BIGMID_LIMBS), k))
+
+# Valid only inside `GC.@preserve x`.
+@inline _limbptr(x::_BigNat) = Ptr{UInt64}(pointer_from_objref(x)) + fieldoffset(_BigNat, 1)
+
+Base.@propagate_inbounds function _limb(x::_BigNat, k::Int)
+    @boundscheck 1 <= k <= _BIGMID_LIMBS || _bignatboundserror(k)
+    return GC.@preserve x unsafe_load(_limbptr(x), k)
+end
+
+Base.@propagate_inbounds function _setlimb!(x::_BigNat, k::Int, v::UInt64)
+    @boundscheck 1 <= k <= _BIGMID_LIMBS || _bignatboundserror(k)
+    GC.@preserve x unsafe_store!(_limbptr(x), v, k)
+    return x
+end
+
+@inline function _bignat(v::UInt64)
+    x = _BigNat()
+    x.n = 0
+    if v != 0
+        _setlimb!(x, 1, v)
+        x.n = 1
+    end
+    return x
+end
+
+# x = x * m + a; false if the result needs more than `_BIGMID_LIMBS` limbs
+@inline function _bignatmuladd!(x::_BigNat, m::UInt64, a::UInt64)
+    carry = a
+    for k in 1:x.n
+        p = UInt128(_limb(x, k)) * m + carry
+        _setlimb!(x, k, p % UInt64)
+        carry = (p >> 64) % UInt64
+    end
+    if carry != 0
+        x.n < _BIGMID_LIMBS || return false
+        x.n += 1
+        _setlimb!(x, x.n, carry)
+    end
+    return true
+end
+
+# x *= 5^e for e ≥ 0
+@inline function _bignatpow5!(x::_BigNat, e::Int)
+    while e >= 27
+        _bignatmuladd!(x, _POW5U64[28], zero(UInt64)) || return false
+        e -= 27
+    end
+    return e == 0 || _bignatmuladd!(x, _POW5U64[e + 1], zero(UInt64))
+end
+
+# x <<= s for s ≥ 0
+@inline function _bignatshl!(x::_BigNat, s::Int)
+    (s == 0 || x.n == 0) && return true
+    words = s >> 6
+    bits = s & 63
+    top = bits == 0 ? zero(UInt64) : _limb(x, x.n) >> (64 - bits)
+    n = x.n + words + (top != 0)
+    n <= _BIGMID_LIMBS || return false
+    top != 0 && _setlimb!(x, n, top)
+    for k in x.n:-1:1
+        v = _limb(x, k) << bits
+        bits != 0 && k > 1 && (v |= _limb(x, k - 1) >> (64 - bits))
+        _setlimb!(x, k + words, v)
+    end
+    for k in 1:words
+        _setlimb!(x, k, zero(UInt64))
+    end
+    x.n = n
+    return true
+end
+
+@inline function _bignatcmp(x::_BigNat, y::_BigNat)
+    x.n == y.n || return x.n < y.n ? -1 : 1
+    for k in x.n:-1:1
+        a, b = _limb(x, k), _limb(y, k)
+        a == b || return a < b ? -1 : 1
+    end
+    return 0
+end
 
 function _bigmidpointcmp(::Type{T}, buf::AbstractVector{UInt8}, i::Int, j::Int,
                          decimal::UInt8, lowerbits::UInt64, groupmark=nothing) where
@@ -798,7 +897,11 @@ function _bigmidpointcmp(::Type{T}, buf::AbstractVector{UInt8}, i::Int, j::Int,
     @inbounds if i <= j && (buf[i] == UInt8('-') || buf[i] == UInt8('+'))
         i += 1
     end
-    digits = UInt8[]
+    # First pass: locate the significant digits and the exponent, so that a token
+    # this check rejects costs no big-integer arithmetic.
+    firstdigit = 0   # index of the first nonzero digit
+    lastdigit = 0    # index of the last nonzero digit
+    ndigits = 0      # digits from firstdigit to lastdigit
     point = false
     fraction = 0
     pendingzeros = 0
@@ -808,17 +911,18 @@ function _bigmidpointcmp(::Type{T}, buf::AbstractVector{UInt8}, i::Int, j::Int,
         digit = byte - UInt8('0')
         if digit <= 0x09
             point && (fraction += 1)
-            if isempty(digits)
-                digit == 0 || push!(digits, byte)
+            if ndigits == 0
+                if digit != 0
+                    firstdigit = lastdigit = i
+                    ndigits = 1
+                end
             elseif digit == 0
                 pendingzeros += 1
             else
-                length(digits) + pendingzeros < _BIGMID_MAXDIG || return (0, false)
-                for _ in 1:pendingzeros
-                    push!(digits, UInt8('0'))
-                end
-                push!(digits, byte)
+                ndigits + pendingzeros < _BIGMID_MAXDIG || return (0, false)
+                ndigits += pendingzeros + 1
                 pendingzeros = 0
+                lastdigit = i
             end
         elseif byte == decimal
             point = true
@@ -841,25 +945,40 @@ function _bigmidpointcmp(::Type{T}, buf::AbstractVector{UInt8}, i::Int, j::Int,
         end
         i += 1
     end
-    isempty(digits) && return (0, false)
+    ndigits == 0 && return (0, false)
     q = exponent - Int128(fraction - pendingzeros)
     # The caller's bracket is finite, so a usable exponent is far inside this range.
     -4000 <= q <= 4000 || return (0, false)
-    real = parse(BigInt, String(digits))
+    # Second pass: the digits firstdigit:lastdigit, 19 at a time.
+    real = _bignat(zero(UInt64))
+    chunk = zero(UInt64)
+    chunklen = 0
+    for k in firstdigit:lastdigit
+        digit = buf[k] - UInt8('0')
+        digit <= 0x09 || continue   # decimal point or group mark
+        if chunklen == 19
+            _bignatmuladd!(real, _POW10U64[20], chunk) || return (0, false)
+            chunk = zero(UInt64)
+            chunklen = 0
+        end
+        chunk = 10chunk + digit
+        chunklen += 1
+    end
+    _bignatmuladd!(real, _POW10U64[chunklen + 1], chunk) || return (0, false)
     midpoint, exponent2 = _floatmidpoint(T, lowerbits)
-    theoretical = BigInt(midpoint)
+    theoretical = _bignat(midpoint)
     if q >= 0
-        real *= big(5)^Int(q)
+        _bignatpow5!(real, Int(q)) || return (0, false)
     else
-        theoretical *= big(5)^Int(-q)
+        _bignatpow5!(theoretical, Int(-q)) || return (0, false)
     end
     shift = Int(q) - exponent2
     if shift >= 0
-        real <<= shift
+        _bignatshl!(real, shift) || return (0, false)
     else
-        theoretical <<= -shift
+        _bignatshl!(theoretical, -shift) || return (0, false)
     end
-    return (cmp(real, theoretical), true)
+    return (_bignatcmp(real, theoretical), true)
 end
 
 # Short Float16 boundaries fit in one UInt128. Reusing the exact decimal parts
